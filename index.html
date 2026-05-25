@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <title>Undyne the Undying - Stage 5 Blue Trial</title>
+    <link href="https://googleapis.com" rel="stylesheet">
+    <style>
+        body { background-color: #000; color: #fff; font-family: 'DotGothic16', monospace; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; overflow: hidden; user-select: none; }
+        #gameContainer { position: relative; width: 600px; height: 600px; }
+        canvas { border: 4px solid #fff; background: #000; }
+    </style>
+</head>
+<body>
+<div id="gameContainer">
+    <canvas id="gameCanvas" width="600" height="600"></canvas>
+</div>
+<script>
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+
+// ゲーム基本変数（アンダインの最大HP70、初期アイテム4個）
+let playerHp = 56, playerMaxHp = 56, undyneHp = 70, undyneMaxHp = 70;
+let gameState = "MENU", gameTick = 0, score = 0, selectedCommand = 0, selectedAct = 0;
+let itemCount = 4; 
+let textMessage = "アンダイン「さあ きさまの ほんきを みせてみろ」", spearSpeedBonus = 0; 
+let totalSpearsSpawned = 0, spearsHandledCount = 0, maxSpearsPerTurn = 10;
+const soulX = canvas.width / 2, soulY = canvas.height / 2 + 60, shieldDistance = 35;
+let shieldDirection = 0, spears = [];
+
+// 自由移動モード用のソウル座標
+let freeSoulX = canvas.width / 2, freeSoulY = canvas.height / 2 + 60;
+let currentStage = 1, keysPressed = {}; 
+
+// ハートデータを16進数で超圧縮（エラー防止）
+const heartRows = [0x18c0, 0x3fe0, 0x7ff0, 0x7ff0, 0x7ff0, 0x3fe0, 0x1fc0, 0x0f80, 0x0700, 0x0200];
+function drawPixelSoul(cx, cy, color = "#ff0000") {
+    ctx.fillStyle = color;
+    for (let r = 0; r < heartRows.length; r++) {
+        for (let c = 0; c < 14; c++) {
+            if ((heartRows[r] >> (13 - c)) & 1) {
+                ctx.fillRect(cx - 14 + c * 2, cy - 10 + r * 2, 2, 2);
+            }
+        }
+    }
+}
+// キー入力の監視と同時押し管理
+window.addEventListener("keydown", (e) => { 
+    keysPressed[e.key] = true; 
+    if ((gameState === "GAMEOVER" || gameState === "WIN") && (e.key === " " || e.key === "Enter" || e.key === "r" || e.key === "R")) { 
+        resetGame(); return; 
+    }
+    if (gameState === "MENU") {
+        if (e.key === "ArrowLeft")  selectedCommand = (selectedCommand - 1 + 3) % 3;
+        if (e.key === "ArrowRight") selectedCommand = (selectedCommand + 1) % 3;
+        if (e.key === "z" || e.key === "Z" || e.key === "Enter") handleMainCommand();
+    } else if (gameState === "ACT_SELECT") {
+        if (e.key === "ArrowUp")   selectedAct = (selectedAct - 1 + 3) % 3;
+        if (e.key === "ArrowDown") selectedAct = (selectedAct + 1) % 3;
+        if (e.key === "x" || e.key === "X") gameState = "MENU"; 
+        if (e.key === "z" || e.key === "Z" || e.key === "Enter") handleActChoice();
+    } else if (gameState === "DEFEND") {
+        if (currentStage === 1) {
+            if (e.key === "ArrowUp") shieldDirection = 0; if (e.key === "ArrowRight") shieldDirection = 1;
+            if (e.key === "ArrowDown") shieldDirection = 2; if (e.key === "ArrowLeft") shieldDirection = 3;
+        }
+    }
+});
+window.addEventListener("keyup", (e) => { keysPressed[e.key] = false; });
+
+// メインコマンド選択（運任せ攻撃 ＆ アイテムその場消費）
+function handleMainCommand() {
+    if (selectedCommand === 0) {
+        let isHit = Math.random() < 0.5; 
+        if (isHit) { 
+            undyneHp -= 5; 
+            if (undyneHp <= 0) { undyneHp = 0; gameState = "WIN"; gameTick = 0; return; } 
+            textMessage = `＊ アンダインに 5 のダメージ！`; 
+        } 
+        else { textMessage = `＊ アンダインは こうげきを かるがると よけた。`; }
+        startDefenseTurn(); 
+    } else if (selectedCommand === 1) { 
+        gameState = "ACT_SELECT"; selectedAct = 0; 
+    } else if (selectedCommand === 2) {
+        if (itemCount > 0) { 
+            playerHp = Math.min(playerMaxHp, playerHp + 25); 
+            itemCount--; 
+            textMessage = `＊ ビチャチャを飲んだ。HPが25回復した！\n＊ (のこりのビチャチャ: ${itemCount}個)\n＊ 立て直しに手一杯で 攻撃できなかった！`;
+            startDefenseTurn(); 
+        } else { 
+            textMessage = "＊ もうアイテムがない！"; 
+        }
+    }
+}
+
+// 行動メニュー選択
+function handleActChoice() {
+    if (selectedAct === 0) textMessage = "＊ 話す話題が思いつかない。";
+    else if (selectedAct === 1) textMessage = "＊ アンダインを ほめた！\n＊ アンダインは すこし もてあましている…！";
+    else if (selectedAct === 2) textMessage = "＊ アンダインに ディナーを提案した！\n＊ アンダイン「戦いの真っ最中だ！ふざけるな！」";
+    startDefenseTurn();
+}
+// 各ステージごとの槍の生成ロジック（ステージ5用の青い槍を追加）
+function spawnSpear(fromDirection, speed = 4, mode = "normal") {
+    let x = soulX, y = soulY, dx = 0, dy = 0, d = 280, angle = 0;
+    if (mode === "bottom_single") { x = 180 + 20 + Math.random() * 200; y = 500; dy = -speed; } 
+    else if (mode === "bottom_triple") { x = fromDirection; y = 500; dy = -speed; } 
+    else if (mode === "5way") {
+        angle = (fromDirection * (Math.PI * 2 / 5)) + (gameTick * 0.02);
+        x = soulX + Math.cos(angle) * d; y = soulY + Math.sin(angle) * d;
+        dx = -Math.cos(angle) * speed; dy = -Math.sin(angle) * speed;
+    } else if (mode === "side_mass") {
+        // 第4ステージ用：横長枠（X:140〜460, Y:330〜430）の左右から
+        if (fromDirection === 3) { x = 100; y = 340 + Math.random() * 80; dx = speed; } 
+        else { x = 500; y = 340 + Math.random() * 80; dx = -speed; }
+    } else if (mode === "blue_drop") {
+        // 第5ステージ用：縦長枠（X:240〜360, Y:200〜500）の上から大量に降る青い槍
+        x = 245 + Math.random() * 110; y = 150; dy = speed;
+    } else {
+        if (fromDirection === 0) { y -= d; dy = speed; } 
+        else if (fromDirection === 1) { x += d; dx = -speed; }
+        else if (fromDirection === 2) { y += d; dy = -speed; } 
+        else if (fromDirection === 3) { x -= d; dx = speed; }
+    }
+    spears.push({ x: x, y: y, dx: dx, dy: dy, angle: angle, direction: fromDirection, active: true, mode: mode });
+    totalSpearsSpawned++;
+}
+
+function resetGame() { playerHp = 56; undyneHp = 70; undyneMaxHp = 70; score = 0; spears = []; gameState = "MENU"; gameTick = 0; itemCount = 4; textMessage = "アンダイン「さあ きさまの ほんきを みせてみろ」"; spearSpeedBonus = 0; selectedCommand = 0; maxSpearsPerTurn = 10; currentStage = 1; freeSoulX = soulX; freeSoulY = soulY; }
+function startDefenseTurn() { gameState = "DEFEND"; gameTick = 0; spears = []; totalSpearsSpawned = 0; spearsHandledCount = 0; freeSoulX = soulX; freeSoulY = soulY; }
+
+// 全5ステージのパターン進行制御（枠の変形を含む）
+function updateStagePatterns() {
+    // ステージに合わせて枠の形を変える
+    if (currentStage === 4) {
+        // 第4ステージ：縦に小さく横に長い長方形（横幅320、縦幅100）
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 4; ctx.strokeRect(140, 330, 320, 100);
+    } else if (currentStage === 5) {
+        // 第5ステージ：横に狭く縦に長い長方形（横幅120、縦幅300）
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 4; ctx.strokeRect(240, 200, 120, 300);
+    } else {
+        // 通常の正方形
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 4; ctx.strokeRect(180, 260, 240, 240);
+    }
+
+    // 自由移動モード（ステージ2、3、4、5共通）
+    if (currentStage >= 2) {
+        let moveSpeed = 4;
+        if (keysPressed["ArrowUp"]) freeSoulY -= moveSpeed; if (keysPressed["ArrowDown"]) freeSoulY += moveSpeed;
+        if (keysPressed["ArrowLeft"]) freeSoulX -= moveSpeed; if (keysPressed["ArrowRight"]) freeSoulX += moveSpeed;
+        
+        // 各枠のサイズに合わせてハートの移動範囲を制限
+        if (currentStage === 4) {
+            if (freeSoulX < 155) freeSoulX = 155; if (freeSoulX > 445) freeSoulX = 445;
+            if (freeSoulY < 345) freeSoulY = 345; if (freeSoulY > 415) freeSoulY = 415;
+        } else if (currentStage === 5) {
+            // 第5ステージ用の移動制限
+            if (freeSoulX < 255) freeSoulX = 255; if (freeSoulX > 345) freeSoulX = 345;
+            if (freeSoulY < 215) freeSoulY = 215; if (freeSoulY > 485) freeSoulY = 485;
+        } else {
+            if (freeSoulX < 195) freeSoulX = 195; if (freeSoulX > 405) freeSoulX = 405;
+            if (freeSoulY < 275) freeSoulY = 275; if (freeSoulY > 485) freeSoulY = 485;
+        }
+        drawPixelSoul(freeSoulX, freeSoulY, "#ff0000"); 
+    }
+
+    if (currentStage === 1) {
+        ctx.fillStyle = "#aaa"; ctx.font = "16px 'DotGothic16', monospace"; ctx.fillText(`ステージ1: あと ${Math.max(0, maxSpearsPerTurn - spearsHandledCount)} 本`, 185, 285);
+        if (totalSpearsSpawned < maxSpearsPerTurn && gameTick % 40 === 0) spawnSpear(Math.floor(Math.random() * 4), 5, "normal");
+        if (spearsHandledCount >= maxSpearsPerTurn) { gameState = "MENU"; currentStage = 2; }
+        drawPixelSoul(soulX, soulY, "#ff0000");
+    } else if (currentStage === 2) {
+        ctx.fillStyle = "#aaa"; ctx.font = "16px 'DotGothic16', monospace"; ctx.fillText(`ステージ2: のこり ${Math.max(0, Math.ceil((400 - gameTick)/60))} 秒`, 185, 285);
+        if (gameTick < 400 && gameTick % 12 === 0) spawnSpear(2, 6, "bottom_single");
+        if (gameTick >= 400) { gameState = "MENU"; currentStage = 3; }
+    } else if (currentStage === 3) {
+        ctx.fillStyle = "#aaa"; ctx.font = "16px 'DotGothic16', monospace"; ctx.fillText(`ステージ3: のこり ${Math.max(0, Math.ceil((400 - gameTick)/60))} 秒`, 185, 285);
+        if (gameTick < 400 && gameTick % 20 === 0) spawnSpear(Math.floor(Math.random() * 5), 4.5, "5way");
+        if (gameTick < 400 && gameTick % 40 === 0) { spawnSpear(200, 5.5, "bottom_triple"); spawnSpear(300, 5.5, "bottom_triple"); spawnSpear(400, 5.5, "bottom_triple"); }
+        if (gameTick >= 400) { gameState = "MENU"; currentStage = 4; }
+    } else if (currentStage === 4) {
+        ctx.fillStyle = "#aaa"; ctx.font = "16px 'DotGothic16', monospace"; ctx.fillText(`ステージ4: のこり ${Math.max(0, Math.ceil((400 - gameTick)/60))} 秒`, 145, 355);
+        if (gameTick < 400 && gameTick % 10 === 0) spawnSpear(Math.random() < 0.5 ? 1 : 3, 6.5, "side_mass");
+        if (gameTick >= 400) { gameState = "MENU"; currentStage = 5; } 
+    } else if (currentStage === 5) {
+        ctx.fillStyle = "#aaa"; ctx.font = "16px 'DotGothic16', monospace"; ctx.fillText(`ステージ5: のこり ${Math.max(0, Math.ceil((400 - gameTick)/60))} 秒`, 245, 185);
+        if (gameTick < 400 && gameTick % 8 === 0) spawnSpear(0, 5.5, "blue_drop");
+        if (gameTick >= 400) { gameState = "MENU"; currentStage = 1; } 
+    }
+
+    if (currentStage === 1) {
+        ctx.strokeStyle = "#00ff00"; ctx.lineWidth = 5; ctx.lineCap = "square"; ctx.beginPath(); let b = 25;
+        if (shieldDirection === 0) { ctx.moveTo(soulX - b, soulY - shieldDistance); ctx.lineTo(soulX + b, soulY - shieldDistance); }
+        else if (shieldDirection === 1) { ctx.moveTo(soulX + shieldDistance, soulY - b); ctx.lineTo(soulX + shieldDistance, soulY + b); }
+        else if (shieldDirection === 2) { ctx.moveTo(soulX - b, soulY + shieldDistance); ctx.lineTo(soulX + b, soulY + shieldDistance); }
+        else if (shieldDirection === 3) { ctx.moveTo(soulX - shieldDistance, soulY - b); ctx.lineTo(soulX - shieldDistance, soulY + b); }
+        ctx.stroke();
+    }
+}
+// 槍の当たり判定と移動処理（ステージ5の「青色の移動時のみ被弾」ルールを追加）
+function updateSpearsAndCollisions() {
+    let isFreeMove = (currentStage >= 2);
+    
+    // ハートが動いているかどうかをチェック（上下左右いずれかのキーが押されているか）
+    let isMoving = keysPressed["ArrowUp"] || keysPressed["ArrowDown"] || keysPressed["ArrowLeft"] || keysPressed["ArrowRight"];
+
+    for (let i = spears.length - 1; i >= 0; i--) {
+        let s = spears[i]; s.x += s.dx; s.y += s.dy;
+        let targetX = isFreeMove ? freeSoulX : soulX;
+        let targetY = isFreeMove ? freeSoulY : soulY;
+        let d = Math.hypot(s.x - targetX, s.y - targetY);
+
+        // 槍の色の決定（ステージ5のblue_dropは鮮やかな青色にする）
+        if (s.mode === "blue_drop") {
+            ctx.strokeStyle = "#00a2ff"; // 綺麗な青色攻撃
+        } else {
+            ctx.strokeStyle = "#00ffff"; // 通常の水色
+        }
+
+        // 槍の描画処理
+        ctx.lineWidth = 4; ctx.beginPath();
+        if (s.mode === "bottom_single" || s.mode === "bottom_triple") { 
+            ctx.moveTo(s.x, s.y + 20); ctx.lineTo(s.x, s.y); 
+        } else if (s.mode === "5way") { 
+            ctx.moveTo(s.x - Math.cos(s.angle)*20, s.y - Math.sin(s.angle)*20); ctx.lineTo(s.x, s.y); 
+        } else if (s.mode === "side_mass") {
+            ctx.moveTo(s.x - 20, s.y); ctx.lineTo(s.x, s.y);
+        } else if (s.mode === "blue_drop") {
+            ctx.moveTo(s.x, s.y - 20); ctx.lineTo(s.x, s.y); // 上から下に降る槍
+        } else {
+            if (s.direction === 0) { ctx.moveTo(s.x, s.y - 20); ctx.lineTo(s.x, s.y); } 
+            else if (s.direction === 1) { ctx.moveTo(s.x + 20, s.y); ctx.lineTo(s.x, s.y); }
+            else if (s.direction === 2) { ctx.moveTo(s.x, s.y + 20); ctx.lineTo(s.x, s.y); } 
+            else if (s.direction === 3) { ctx.moveTo(s.x - 20, s.y); ctx.lineTo(s.x, s.y); }
+        }
+        ctx.stroke();
+
+        // ガード判定 (ステージ1のみ有効)
+        if (currentStage === 1 && s.mode === "normal" && s.active && d <= shieldDistance + 6 && d >= shieldDistance - 8 && s.direction === shieldDirection) { 
+            spears.splice(i, 1); score += 150; spearsHandledCount++; continue; 
+        }
+        
+        // 被弾判定（通常攻撃 or ステージ5の青い槍用特殊条件）
+        let hitDist = (currentStage === 4) ? 8 : 11;
+        if (s.active && d < hitDist) { 
+            // ★ステージ5の青い槍（blue_drop）の場合、ハートが動いている（isMovingがtrue）時だけダメージを喰らう
+            if (s.mode === "blue_drop" && !isMoving) {
+                // 動いていなければダメージを受けず、そのままスルーさせます
+                continue;
+            }
+
+            // 通常の被弾処理（または動いている時の青槍被弾）
+            playerHp -= 8; spears.splice(i, 1); 
+            if (currentStage === 1) spearsHandledCount++; 
+            if (playerHp <= 0) { playerHp = 0; gameState = "GAMEOVER"; } 
+            continue; 
+        }
+        
+        // 画面外処理（またはステージ5で枠の下端を超えたら削除）
+        if (s.x < 0 || s.x > canvas.width || s.y < 0 || s.y > canvas.height || (currentStage === 5 && s.y > 510)) { 
+            spears.splice(i, 1); if (currentStage === 1) spearsHandledCount++; 
+        }
+    }
+}
+
+// メイン無限描画ループ
+function loop() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height); gameTick++;
+    
+    ctx.font = "22px 'DotGothic16', monospace"; ctx.fillStyle = "#fff"; ctx.fillText("不死身のアンダイン", 40, 50);
+    ctx.fillStyle = "#444"; ctx.fillRect(40, 65, 200, 15); ctx.fillStyle = "#00ff00"; ctx.fillRect(40, 65, (undyneHp / undyneMaxHp) * 200, 15);
+    ctx.font = "16px 'DotGothic16', monospace"; ctx.fillStyle = "#fff"; ctx.fillText("YOU  LV 10", 40, 545);
+    ctx.fillStyle = "#ff0000"; ctx.fillRect(140, 532, playerMaxHp * 2, 18); ctx.fillStyle = "#ffff00"; ctx.fillRect(140, 532, playerHp * 2, 18);
+    ctx.fillStyle = "#fff"; ctx.fillText(`${playerHp} / ${playerMaxHp}`, 150 + playerMaxHp * 2, 545);
+
+    if (gameState === "MENU") {
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 4; ctx.strokeRect(40, 230, 520, 180);
+        ctx.fillStyle = "#fff"; ctx.font = "18px 'DotGothic16', monospace";
+        let lines = textMessage.split("\n"); for(let i=0; i<lines.length; i++) ctx.fillText(lines[i], 70, 275 + i*30);
+        const cmds = ["［こうげき］", "［こうどう］", "［アイテム］"];
+        for (let i = 0; i < cmds.length; i++) {
+            if (i === selectedCommand) { ctx.fillStyle = "#ffff00"; drawPixelSoul(60 + i * 160 + 15, 362, "#ff0000"); } else { ctx.fillStyle = "#fff"; }
+            ctx.font = "20px 'DotGothic16', monospace"; ctx.fillText(cmds[i], 60 + i * 160 + 30, 372);
+        }
+    } else if (gameState === "ACT_SELECT") {
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 4; ctx.strokeRect(40, 230, 520, 180);
+        const acts = ["＊ はなす", "＊ ほめる", "＊ ディナー"];
+        for (let i = 0; i < acts.length; i++) {
+            if (i === selectedAct) { ctx.fillStyle = "#ffff00"; drawPixelSoul(75, 274 + i * 40, "#ff0000"); } else { ctx.fillStyle = "#fff"; }
+            ctx.font = "20px 'DotGothic16', monospace"; ctx.fillText(acts[i], 100, 282 + i * 40);
+        }
+    } else if (gameState === "DEFEND") {
+        updateStagePatterns();
+        updateSpearsAndCollisions();
+    } else if (gameState === "GAMEOVER") {
+        ctx.fillStyle = "rgba(0,0,0,0.85)"; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.fillStyle = "#ff0000"; ctx.font = "46px 'DotGothic16', monospace"; ctx.fillText("GAME OVER", canvas.width / 2 - 120, canvas.height / 2 - 20);
+        ctx.fillStyle = "#fff"; ctx.font = "18px 'DotGothic16', monospace"; ctx.fillText("［Space］キーでもう一度挑戦する", canvas.width / 2 - 165, canvas.height / 2 + 30);
+    } else if (gameState === "WIN") {
+        ctx.fillStyle = "rgba(0,0,0,0.95)"; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.fillStyle = "#fff"; ctx.font = "20px 'DotGothic16', monospace";
+        ctx.fillText("＊ 不死身のアンダインを 打ち破った！", 100, 180);
+        if(gameTick > 60)  ctx.fillText("＊ 彼女の体は 地底の塵へと 還っていく…", 100, 240);
+        if(gameTick > 120) ctx.fillText("＊ しかし 確定した未来が きさまを 呼び戻す。", 100, 300);
+        if(gameTick > 180) { ctx.fillStyle = "#00ff00"; ctx.fillText("＊ さあ… 次の旅へ 進おう。", 100, 360); ctx.fillStyle = "#aaa"; ctx.font = "16px 'DotGothic16', monospace"; ctx.fillText("［Space］キーで新たなループへ…", 180, 440); }
+    }
+    requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
